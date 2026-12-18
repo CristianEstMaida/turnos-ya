@@ -57,3 +57,136 @@ create table if not exists public.appointments (
 create index if not exists idx_services_business on public.services(business_id);
 create index if not exists idx_availability_business_day on public.availability_rules(business_id, day_of_week);
 create index if not exists idx_appointments_business_date on public.appointments(business_id, date);
+
+-- ==========================================
+-- ROW LEVEL SECURITY (POLICIES)
+-- ==========================================
+
+-- Aseguramos RLS activo en las 4 tablas
+alter table public.businesses enable row level security;
+alter table public.services enable row level security;
+alter table public.availability_rules enable row level security;
+alter table public.appointments enable row level security;
+
+-- 1. BUSINESSES
+-- Lectura pública (para cargar /negocio por slug)
+create policy "businesses_public_read"
+  on public.businesses for select
+  to anon, authenticated
+  using (true);
+
+-- El dueño puede crear, editar y borrar su propio negocio
+create policy "businesses_owner_insert"
+  on public.businesses for insert
+  to authenticated
+  with check (owner_id = auth.uid());
+
+create policy "businesses_owner_update"
+  on public.businesses for update
+  to authenticated
+  using (owner_id = auth.uid())
+  with check (owner_id = auth.uid());
+
+create policy "businesses_owner_delete"
+  on public.businesses for delete
+  to authenticated
+  using (owner_id = auth.uid());
+
+-- 2. SERVICES
+-- Lectura pública solo de servicios activos
+create policy "services_public_read_active"
+  on public.services for select
+  to anon, authenticated
+  using (is_active = true);
+
+-- El dueño puede ver (incluidos inactivos) y gestionar sus servicios
+create policy "services_owner_all"
+  on public.services for all
+  to authenticated
+  using (
+    exists (
+      select 1 from public.businesses b
+      where b.id = services.business_id and b.owner_id = auth.uid()
+    )
+  )
+  with check (
+    exists (
+      select 1 from public.businesses b
+      where b.id = services.business_id and b.owner_id = auth.uid()
+    )
+  );
+
+-- 3. AVAILABILITY_RULES
+-- Lectura pública de horarios de atención
+create policy "availability_public_read"
+  on public.availability_rules for select
+  to anon, authenticated
+  using (true);
+
+-- El dueño gestiona sus horarios
+create policy "availability_owner_all"
+  on public.availability_rules for all
+  to authenticated
+  using (
+    exists (
+      select 1 from public.businesses b
+      where b.id = availability_rules.business_id and b.owner_id = auth.uid()
+    )
+  )
+  with check (
+    exists (
+      select 1 from public.businesses b
+      where b.id = availability_rules.business_id and b.owner_id = auth.uid()
+    )
+  );
+
+-- 4. APPOINTMENTS
+-- El público puede crear turnos nuevos (sin poder leer los de otros)
+create policy "appointments_public_insert"
+  on public.appointments for insert
+  to anon, authenticated
+  with check (status in ('pending', 'confirmed'));
+
+-- Solo el dueño puede leer, editar (confirmar/cancelar/atendido) y borrar turnos de su negocio
+create policy "appointments_owner_all"
+  on public.appointments for all
+  to authenticated
+  using (
+    exists (
+      select 1 from public.businesses b
+      where b.id = appointments.business_id and b.owner_id = auth.uid()
+    )
+  )
+  with check (
+    exists (
+      select 1 from public.businesses b
+      where b.id = appointments.business_id and b.owner_id = auth.uid()
+    )
+  );
+
+-- ==========================================
+-- FUNCIÓN RPC PÚBLICA: HORARIOS OCUPADOS
+-- Devuelve solo rangos ocupados, sin exponer nombres ni teléfonos
+-- ==========================================
+create or replace function public.get_occupied_slots(
+  p_business_id uuid,
+  p_date date
+)
+returns table (
+  start_time time,
+  end_time time,
+  status text
+)
+language sql
+security definer
+set search_path = public
+as $$
+  select a.start_time, a.end_time, a.status
+  from public.appointments a
+  where a.business_id = p_business_id
+    and a.date = p_date
+    and a.status in ('pending', 'confirmed', 'completed', 'blocked')
+  order by a.start_time;
+$$;
+
+grant execute on function public.get_occupied_slots(uuid, date) to anon, authenticated;
